@@ -1,125 +1,63 @@
 name: Docker CI/CD Pipeline
-
-# Trigger the workflow on push to main branch and pull requests
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
+  workflow_dispatch:
 
-# Environment variables available to all jobs
-env:
-  DOCKER_IMAGE_NAME: docker-cicd-demo
-  DOCKER_REGISTRY: docker.io
+permissions:
+  contents: read
 
 jobs:
-  # Job 1: Build and Test
   build-and-test:
-    runs-on: ubuntu-latest
-    
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
     steps:
-    # Step 1: Checkout the repository code
-    - name: Checkout repository
-      uses: actions/checkout@v4
-    
-    # Step 2: Set up Node.js environment for testing
-    - name: Set up Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: '18'
-        cache: 'npm'
-    
-    # Step 3: Install dependencies
-    - name: Install dependencies
-      run: npm install
-    
-    # Step 4: Run application tests
-    - name: Run tests
-      run: |
-        # Start the application in background
-        npm start &
-        APP_PID=$!
-        
-        # Wait for application to start
-        sleep 5
-        
-        # Run tests
-        npm test
-        
-        # Clean up
-        kill $APP_PID
-    
-    # Step 5: Set up Docker Buildx
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
-    
-    # Step 6: Build Docker image for testing
-    - name: Build Docker image
-      uses: docker/build-push-action@v5
-      with:
-        context: .
-        push: false
-        tags: ${{ env.DOCKER_IMAGE_NAME }}:test
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
-    
-    # Step 7: Test Docker image
-    - name: Test Docker image
-      run: |
-        # Run container in background
-        docker build -t ${{ env.DOCKER_IMAGE_NAME }}:test .
-        docker run -d -p 3000:3000 --name test-container ${{ env.DOCKER_IMAGE_NAME }}:test
-        
-        # Wait for container to start
-        sleep 10
-        
-        # Test the container
-        curl -f http://localhost:3000/health || exit 1
-        
-        # Clean up
-        docker stop test-container
-        docker rm test-container
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
-  # Job 2: Build and Push to Docker Hub (only on main branch)
-  build-and-push:
-    needs: build-and-test
-    runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
-    
-    steps:
-    # Step 1: Checkout repository
-    - name: Checkout repository
-      uses: actions/checkout@v4
-    
-    # Step 2: Set up Docker Buildx
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
-    
-    # Step 3: Login to Docker Hub
-    - name: Login to Docker Hub
-      uses: docker/login-action@v3
-      with:
-        username: ${{ secrets.DOCKER_USERNAME }}
-        password: ${{ secrets.DOCKER_PASSWORD }}
-    
-    # Step 4: Extract metadata for tags and labels
-    - name: Extract metadata
-      id: meta
-      uses: docker/metadata-action@v5
-      with:
-        images: ${{ secrets.DOCKER_USERNAME }}/${{ env.DOCKER_IMAGE_NAME }}
-        tags: |
-          type=ref,event=branch
-          type=sha,prefix={{branch}}-
-          type=raw,value=latest,enable={{is_default_branch}}
-    
-    # Step 5: Build and push Docker image
-    - name: Build and push Docker image
-      uses: docker/build-push-action@v5
-      with:
-        context: .
-        push: true
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+      - name: Build once and verify the running container
+        run: |
+          set -euo pipefail
+          image="docker-cicd-demo:$GITHUB_SHA"
+          docker compose config --quiet
+          docker build --tag "$image" .
+          docker run -d --name tested --health-interval=2s --health-retries=10 -p 127.0.0.1:3000:3000 "$image"
+          trap 'docker rm -f tested >/dev/null' EXIT
+          for attempt in {1..45}; do
+            state=$(docker inspect --format '{{.State.Health.Status}}' tested)
+            echo "Health check $attempt: $state"
+            if [[ "$state" != starting ]]; then break; fi
+            sleep 1
+          done
+          if [[ "$state" != healthy ]]; then
+            docker logs --tail 30 tested
+            exit 1
+          fi
+          node test.js
+          runtime_uid=$(docker exec tested id -u)
+          test "$runtime_uid" -gt 0
+          running_id=$(docker inspect --format '{{.Image}}' tested)
+          built_id=$(docker image inspect --format '{{.Id}}' "$image")
+          test "$running_id" = "$built_id"
+
+      - name: Publish the tested image on a release-eligible push
+        if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[no publish]')
+        env:
+          REGISTRY_USER: ${{ secrets.DOCKER_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.DOCKER_PASSWORD }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          test -n "$REGISTRY_USER" && test -n "$REGISTRY_TOKEN" || { echo "Registry credentials missing"; exit 1; }
+          repo="$REGISTRY_USER/docker-cicd-demo"
+          printf '%s' "$REGISTRY_TOKEN" | docker login --username "$REGISTRY_USER" --password-stdin
+          trap 'docker logout >/dev/null' EXIT
+          tags=("$GITHUB_REF_NAME-${GITHUB_SHA:0:7}" "$GITHUB_REF_NAME")
+          if [[ "$GITHUB_REF_NAME" == "$DEFAULT_BRANCH" ]]; then tags+=(latest); fi
+          for tag in "${tags[@]}"; do
+            docker tag "docker-cicd-demo:$GITHUB_SHA" "$repo:$tag"
+            docker push "$repo:$tag"
+          done
