@@ -1,43 +1,27 @@
-const http = require('http');
+const assert = require('node:assert/strict');
 
-// Simple test to check if the server responds
-const options = {
-  hostname: 'localhost',
-  port: 3000,
-  path: '/health',
-  method: 'GET'
-};
+async function verify() {
+  const base = 'http://127.0.0.1:' + (process.env.PORT || '3000');
+  const get = path => fetch(base + path, { signal: AbortSignal.timeout(5000) });
 
-console.log('Starting basic health check test...');
+  const health = await get('/health');
+  assert.equal(health.status, 200);
+  const data = await health.json();
+  assert.equal(data.status, 'healthy');
+  assert.ok(Number.isFinite(data.uptime) && data.uptime >= 0);
 
-const req = http.request(options, (res) => {
-  console.log(`Status Code: ${res.statusCode}`);
-  
-  let data = '';
-  res.on('data', (chunk) => {
-    data += chunk;
-  });
-  
-  res.on('end', () => {
-    try {
-      const response = JSON.parse(data);
-      if (response.status === 'healthy') {
-        console.log('✅ Health check passed!');
-        process.exit(0);
-      } else {
-        console.log('❌ Health check failed!');
-        process.exit(1);
-      }
-    } catch (error) {
-      console.log('❌ Invalid response format');
-      process.exit(1);
-    }
-  });
+  const home = await get('/');
+  assert.equal(home.status, 200);
+  const body = await home.json();
+  assert.equal(body.version, require('./package.json').version);
+  assert.ok(Number.isFinite(Date.parse(body.timestamp)));
+
+  const missing = await get('/does-not-exist');
+  assert.equal(missing.status, 404);
+  console.log('Health, version, timestamp and missing-route checks passed.');
+}
+
+verify().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
 });
-
-req.on('error', (error) => {
-  console.log('❌ Test failed:', error.message);
-  process.exit(1);
-});
-
-req.end();

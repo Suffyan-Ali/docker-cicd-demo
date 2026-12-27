@@ -1,29 +1,9 @@
-# Use official Node.js runtime as base image
-FROM node:18-alpine
-
-# Set working directory in container
-WORKDIR /usr/src/app
-
-# Copy package files
+FROM node:24-alpine
+WORKDIR /srv/app
 COPY package*.json ./
-
-# Install dependencies
-RUN npm install --only=production
-
-# Copy application code
-COPY . .
-
-# Expose port
+RUN npm ci --omit=dev --ignore-scripts
+COPY app.js ./
+USER node
 EXPOSE 3000
-
-# Create non-root user for security
-RUN addgroup -g 1001 -S nodejs
-RUN adduser -S nodejs -u 1001
-USER nodejs
-
-# Health check
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD node -e "require('http').get('http://localhost:3000/health', (res) => { process.exit(res.statusCode === 200 ? 0 : 1) })"
-
-# Start the application
-CMD ["npm", "start"]
+HEALTHCHECK --interval=15s --timeout=3s --retries=3 CMD ["node","-e","fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+CMD ["node","app.js"]
