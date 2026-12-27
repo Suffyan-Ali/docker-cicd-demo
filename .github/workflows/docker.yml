@@ -24,12 +24,24 @@ jobs:
           image="docker-cicd-demo:$GITHUB_SHA"
           docker compose config --quiet
           docker build --tag "$image" .
-          docker run -d --name tested -p 127.0.0.1:3000:3000 "$image"
+          docker run -d --name tested --health-interval=2s --health-retries=10 -p 127.0.0.1:3000:3000 "$image"
           trap 'docker rm -f tested >/dev/null' EXIT
-          curl --max-time 5 --retry 8 --retry-connrefused -fsS http://127.0.0.1:3000/health
+          for attempt in {1..45}; do
+            state=$(docker inspect --format '{{.State.Health.Status}}' tested)
+            echo "Health check $attempt: $state"
+            if [[ "$state" != starting ]]; then break; fi
+            sleep 1
+          done
+          if [[ "$state" != healthy ]]; then
+            docker logs --tail 30 tested
+            exit 1
+          fi
           node test.js
-          test "$(docker exec tested id -u)" != 0
-          test "$(docker inspect --format '{{.Image}}' tested)" = "$(docker image inspect --format '{{.Id}}' "$image")"
+          runtime_uid=$(docker exec tested id -u)
+          test "$runtime_uid" -gt 0
+          running_id=$(docker inspect --format '{{.Image}}' tested)
+          built_id=$(docker image inspect --format '{{.Id}}' "$image")
+          test "$running_id" = "$built_id"
 
       - name: Publish the tested image on a release-eligible push
         if: github.event_name == 'push' && !contains(github.event.head_commit.message, '[no publish]')
